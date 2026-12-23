@@ -6,10 +6,6 @@ from dask.distributed import Client
 
 def main():
 
-    # ---------------------------------------
-    # 1. Read Gaia RR Lyrae CSV
-    # ---------------------------------------
-
     gaia = pd.read_csv("gaia_rrlyrae.csv")
 
     gaia.columns = gaia.columns.str.strip().str.lower()
@@ -28,8 +24,7 @@ def main():
     gaia["ra"] = pd.to_numeric(gaia["ra"])
     gaia["dec"] = pd.to_numeric(gaia["dec"])
 
-    # If the CSV contains a Gaia best-class column,
-    # verify that these really are RR Lyrae candidates.
+  
     class_col = next(
         (
             c for c in [
@@ -46,8 +41,7 @@ def main():
             gaia[class_col].astype(str).str.upper() == "RR"
         ].copy()
 
-    # Use the nominal Gaia classifier if both nominal
-    # and cross-validation rows are present.
+
     if "classifier_name" in gaia.columns:
         if "Ovr" in gaia["classifier_name"].values:
             gaia = gaia[
@@ -59,12 +53,8 @@ def main():
 
     gaia = gaia.drop_duplicates(subset="source_id")
 
-    # This file is assumed to contain RR-only candidates.
-    gaia["variable_type"] = "RR"
 
-    # ---------------------------------------
-    # 2. Convert Gaia dataframe to LSDB
-    # ---------------------------------------
+    gaia["variable_type"] = "RR"
 
     gaia_catalog = lsdb.from_dataframe(
         gaia,
@@ -73,10 +63,6 @@ def main():
         catalog_name="gaia_rrlyrae",
         margin_threshold=5.0
     )
-
-    # ---------------------------------------
-    # 3. Open ZTF DR24 light curves
-    # ---------------------------------------
 
     ztf_catalog = lsdb.open_catalog(
         "s3://ipac-irsa-ztf/ztf/enhanced/dr24/lc/hats",
@@ -90,12 +76,8 @@ def main():
         ]
     )
 
-    # Restrict to ZTF r-band.
     ztf_r = ztf_catalog.query("filterid == 2")
 
-    # ---------------------------------------
-    # 4. Cross-match
-    # ---------------------------------------
 
     print("\nPreparing Gaia-ZTF cross-match...")
 
@@ -105,8 +87,6 @@ def main():
         radius_arcsec=1.0
     )
 
-    # processes=False avoids the Windows
-    # multiprocessing bootstrapping problem.
     with Client(
         processes=False,
         n_workers=1,
@@ -121,14 +101,8 @@ def main():
     print("\nAvailable output columns:")
     print(matches.columns.tolist())
 
-    # ---------------------------------------
-    # 5. Save results
-    # ---------------------------------------
-
-    # Parquet retains the nested light-curve data.
     matches.to_parquet("rrlyrae_ztf_matches.parquet")
 
-    # Also save a simpler CSV for inspecting matches.
     useful_columns = [
         "source_id",
         "variable_type",
