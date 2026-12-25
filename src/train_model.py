@@ -1,3 +1,5 @@
+#NOTE: "data/variable_stars.csv" in features.py needs to include all data eventually. Rn we just have the rr lyrae data you pulled so we'll have to merge all the csvs into one big one for the model training code to work
+
 import pandas as pd
 import joblib
 
