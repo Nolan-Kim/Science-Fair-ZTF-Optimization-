@@ -3,6 +3,8 @@ import pandas as pd
 import numpy as np
 import time
 import re
+import os
+import json
 
 from pathlib import Path
 from astroquery.gaia import Gaia
@@ -17,38 +19,65 @@ INPUT_CANDIDATES = [
     Path("O-result.csv")
 ]
 
-INPUT_CSV = next(
-    (p for p in INPUT_CANDIDATES if p.exists()),
-    None
-)
-
-OUTPUT_DIR = Path("gaia_rrlyrae_download_standardized")
-OUTPUT_DIR.mkdir(exist_ok=True)
+MAX_STARS = 1000
 
 BATCH_SIZE = 5
 METADATA_BATCH_SIZE = 200
 MAX_RETRIES = 3
-MAX_STARS = 1000
 
-OUTPUT_CSV = OUTPUT_DIR / "rrlyrae_G_epoch_observations.csv"
-METADATA_CSV = OUTPUT_DIR / "rrlyrae_metadata_with_subtypes.csv"
+RETRY_NO_DATA = False
+
+OUTPUT_DIR = Path("gaia_rrlyrae_resumable")
+
+CHECKPOINT_DIR = OUTPUT_DIR / "source_checkpoints"
+NO_DATA_DIR = OUTPUT_DIR / "no_data"
+
+METADATA_CACHE = OUTPUT_DIR / "rrlyrae_metadata.csv"
+
+FINAL_CSV = OUTPUT_DIR / "rrlyrae_G_epoch_observations.csv"
 SUMMARY_CSV = OUTPUT_DIR / "rrlyrae_summary.csv"
-FAILED_CSV = OUTPUT_DIR / "failed_source_ids.csv"
-MISSING_CSV = OUTPUT_DIR / "missing_subtype_metadata.csv"
+STATUS_CSV = OUTPUT_DIR / "download_status.csv"
+
+OUTPUT_DIR.mkdir(exist_ok=True)
+CHECKPOINT_DIR.mkdir(exist_ok=True)
+NO_DATA_DIR.mkdir(exist_ok=True)
 
 VALID_SUBTYPES = {"RRAB", "RRC", "RRD"}
 
 
-
 def normalize_id(value):
-    """Convert a Gaia source ID to an exact integer string."""
 
     if pd.isna(value):
         return None
 
-    return str(int(float(value))) if isinstance(
-        value, (float, np.floating)
-    ) else str(value).strip()
+    value = str(value).strip()
+
+    if value.endswith(".0"):
+        value = value[:-2]
+
+    return value
+
+
+def atomic_save_csv(data, path):
+
+    """
+    Write to a temporary file first.
+    Replace the destination only after writing succeeds.
+    """
+
+    temporary_path = path.with_suffix(
+        path.suffix + ".tmp"
+    )
+
+    data.to_csv(
+        temporary_path,
+        index=False
+    )
+
+    os.replace(
+        temporary_path,
+        path
+    )
 
 
 def find_column(columns, possible_names):
@@ -59,6 +88,7 @@ def find_column(columns, possible_names):
     }
 
     for name in possible_names:
+
         if name.lower() in lookup:
             return lookup[name.lower()]
 
@@ -67,39 +97,101 @@ def find_column(columns, possible_names):
 
 def table_to_dataframe(table):
 
-    if hasattr(table, "to_table"):
-        table = table.to_table()
-
     if isinstance(table, pd.DataFrame):
         return table.copy()
 
-    return table.to_pandas()
+    if hasattr(table, "to_table"):
+        table = table.to_table()
 
+    if hasattr(table, "to_pandas"):
+        return table.to_pandas()
 
-def extract_source_id(filename):
-
-    numbers = re.findall(
-        r"(?<!\d)\d{15,20}(?!\d)",
-        str(filename)
+    raise TypeError(
+        f"Unsupported Gaia table object: {type(table)}"
     )
 
-    return numbers[-1] if numbers else None
+
+def get_source_filename(source_id):
+
+    return CHECKPOINT_DIR / f"source_{source_id}.csv"
 
 
+def get_no_data_filename(source_id):
 
-def load_gaia_candidates():
+    return NO_DATA_DIR / f"source_{source_id}.json"
 
-    if INPUT_CSV is None:
 
-        raise FileNotFoundError(
-            "Could not locate your Gaia CSV.\n"
-            "Put it in your project folder or edit "
-            "INPUT_CANDIDATES near the top of this script."
+def save_source_checkpoint(source_id, observations):
+
+    """
+    Save one complete star immediately.
+    A completed file means this star does not need
+    to be downloaded again.
+    """
+
+    path = get_source_filename(source_id)
+
+    observations = observations.sort_values(
+        "time_days"
+    )
+
+    atomic_save_csv(
+        observations,
+        path
+    )
+
+    print(
+        f"CHECKPOINT SAVED: {source_id} "
+        f"({len(observations)} observations)"
+    )
+
+
+def mark_no_data(source_id, reason):
+
+    path = get_no_data_filename(source_id)
+
+    temporary_path = path.with_suffix(".json.tmp")
+
+    with open(temporary_path, "w") as file:
+
+        json.dump(
+            {
+                "source_id": source_id,
+                "reason": reason
+            },
+            file,
+            indent=2
         )
 
-    print("Reading:", INPUT_CSV)
+    os.replace(
+        temporary_path,
+        path
+    )
 
-    gaia = pd.read_csv(INPUT_CSV, dtype={"source_id": "string"})
+
+def load_candidates():
+
+    input_file = next(
+        (
+            path for path in INPUT_CANDIDATES
+            if path.exists()
+        ),
+        None
+    )
+
+    if input_file is None:
+
+        raise FileNotFoundError(
+            "Could not locate your Gaia CSV. "
+            "Add its path to INPUT_CANDIDATES."
+        )
+
+    print("Loading Gaia candidates:", input_file)
+
+    gaia = pd.read_csv(
+        input_file,
+        dtype={"source_id": "string"}
+    )
 
     gaia.columns = [
         str(column).strip().lower()
@@ -109,40 +201,81 @@ def load_gaia_candidates():
     if "source_id" not in gaia.columns:
 
         raise ValueError(
-            "Your CSV needs a source_id column.\n"
-            f"Available columns: {gaia.columns.tolist()}"
+            "Your CSV must contain a source_id column."
         )
 
-    gaia["source_id"] = gaia["source_id"].apply(normalize_id)
+    gaia["source_id"] = (
+        gaia["source_id"].apply(normalize_id)
+    )
 
-    gaia = gaia.dropna(subset=["source_id"])
+    gaia = gaia.dropna(
+        subset=["source_id"]
+    )
 
     gaia = gaia.drop_duplicates(
         subset=["source_id"]
     )
 
-
-    gaia = gaia.head(MAX_STARS).copy()
+    gaia = gaia.head(MAX_STARS)
 
     print("Unique Gaia candidates:", len(gaia))
 
-    return gaia
+    return gaia["source_id"].tolist()
 
 
 
-def query_subtype_metadata(source_ids):
+def load_subtype_metadata(source_ids):
 
-    all_results = []
+    if METADATA_CACHE.exists():
 
-    print("\nRetrieving RR Lyrae subtype classifications...")
+        metadata = pd.read_csv(
+            METADATA_CACHE,
+            dtype={"source_id": "string"}
+        )
+
+        metadata.columns = [
+            str(c).lower() for c in metadata.columns
+        ]
+
+        metadata["source_id"] = (
+            metadata["source_id"].apply(normalize_id)
+        )
+
+    else:
+
+        metadata = pd.DataFrame(
+            columns=[
+                "source_id",
+                "variable_type",
+                "subtype",
+                "period_days"
+            ]
+        )
+
+    known_ids = set(metadata["source_id"].dropna())
+
+    missing_ids = [
+        sid for sid in source_ids
+        if sid not in known_ids
+    ]
+
+    print(
+        "\nSubtype records already cached:",
+        len(known_ids)
+    )
+
+    print(
+        "Subtype records still needed:",
+        len(missing_ids)
+    )
 
     for start in range(
         0,
-        len(source_ids),
+        len(missing_ids),
         METADATA_BATCH_SIZE
     ):
 
-        batch = source_ids[
+        batch = missing_ids[
             start:start + METADATA_BATCH_SIZE
         ]
 
@@ -159,6 +292,8 @@ def query_subtype_metadata(source_ids):
         WHERE source_id IN ({id_list})
         """
 
+        results = None
+
         for attempt in range(1, MAX_RETRIES + 1):
 
             try:
@@ -170,14 +305,6 @@ def query_subtype_metadata(source_ids):
                 )
 
                 results = job.get_results().to_pandas()
-
-                if not results.empty:
-                    all_results.append(results)
-
-                print(
-                    f"Subtype metadata batch "
-                    f"{start // METADATA_BATCH_SIZE + 1} complete."
-                )
 
                 break
 
@@ -191,68 +318,78 @@ def query_subtype_metadata(source_ids):
                 if attempt < MAX_RETRIES:
                     time.sleep(10 * attempt)
 
-                else:
-                    raise RuntimeError(
-                        "Could not retrieve RR Lyrae subtype metadata."
-                    )
+        if results is None:
 
-    if not all_results:
+            raise RuntimeError(
+                "Could not retrieve subtype metadata. "
+                "Rerun the script to try again."
+            )
 
-        raise RuntimeError(
-            "No matching records found in gaiadr4.vari_rrlyrae."
+        if results.empty:
+            continue
+
+        results.columns = [
+            str(c).lower() for c in results.columns
+        ]
+
+        results["source_id"] = (
+            results["source_id"].apply(normalize_id)
         )
 
-    metadata = pd.concat(
-        all_results,
-        ignore_index=True
-    )
+        results["subtype"] = (
+            results["best_classification"]
+            .astype(str)
+            .str.strip()
+            .str.upper()
+        )
 
-    metadata.columns = [
-        str(column).lower()
-        for column in metadata.columns
-    ]
+        results["period_days"] = pd.to_numeric(
+            results["pf"],
+            errors="coerce"
+        )
 
-    metadata["source_id"] = (
-        metadata["source_id"].apply(normalize_id)
-    )
+        results["variable_type"] = "RR Lyrae"
 
-    metadata["subtype"] = (
-        metadata["best_classification"]
-        .astype(str)
-        .str.strip()
-        .str.upper()
-    )
+        new_metadata = results[
+            [
+                "source_id",
+                "variable_type",
+                "subtype",
+                "period_days"
+            ]
+        ]
 
-    metadata["period_days"] = pd.to_numeric(
-        metadata["pf"],
-        errors="coerce"
-    )
+        metadata = pd.concat(
+            [metadata, new_metadata],
+            ignore_index=True
+        )
 
-    metadata["variable_type"] = "RR Lyrae"
+        metadata = metadata.drop_duplicates(
+            subset=["source_id"],
+            keep="last"
+        )
+
+        atomic_save_csv(
+            metadata,
+            METADATA_CACHE
+        )
+
+        print(
+            "Metadata checkpoint saved:",
+            len(metadata)
+        )
+
+        time.sleep(2)
 
     metadata = metadata[
         metadata["subtype"].isin(VALID_SUBTYPES)
     ].copy()
 
-    metadata = metadata.drop_duplicates(
-        subset=["source_id"]
-    )
-
-    return metadata[
-        [
-            "source_id",
-            "variable_type",
-            "subtype",
-            "period_days"
-        ]
-    ]
+    return metadata
 
 
 
-failed_ids = set()
-
-
-def download_batch(source_ids):
+def request_products(source_ids):
 
     for attempt in range(1, MAX_RETRIES + 1):
 
@@ -264,7 +401,7 @@ def download_batch(source_ids):
             )
 
             products = Gaia.load_data(
-                ids=[int(x) for x in source_ids],
+                ids=[int(sid) for sid in source_ids],
 
                 data_release="Gaia DR4",
 
@@ -283,11 +420,11 @@ def download_batch(source_ids):
                 verbose=False
             )
 
-            return products
+            return products, set()
 
         except Exception as error:
 
-            print("Download error:", error)
+            print("Gaia connection error:", error)
 
             if attempt < MAX_RETRIES:
 
@@ -302,33 +439,52 @@ def download_batch(source_ids):
 
         midpoint = len(source_ids) // 2
 
-        print("Splitting batch into smaller requests...")
+        print("Splitting batch...")
 
-        first = download_batch(source_ids[:midpoint])
-        second = download_batch(source_ids[midpoint:])
+        first_products, first_failed = request_products(
+            source_ids[:midpoint]
+        )
 
-        first.update(second)
+        second_products, second_failed = request_products(
+            source_ids[midpoint:]
+        )
 
-        return first
+        first_products.update(second_products)
 
-    failed_ids.add(source_ids[0])
+        return (
+            first_products,
+            first_failed | second_failed
+        )
 
-    print("Could not retrieve:", source_ids[0])
+    print("Source failed:", source_ids[0])
 
-    return {}
+    return {}, {source_ids[0]}
+
 
 
 
 def extract_products(products, requested_ids, metadata_lookup):
 
-    extracted = []
+    extracted = {}
+
+    requested_set = set(requested_ids)
 
     for filename, tables in products.items():
 
         if not isinstance(tables, (list, tuple)):
             tables = [tables]
 
-        filename_id = extract_source_id(filename)
+
+        filename_id = None
+
+        for source_id in requested_ids:
+
+            pattern = rf"(?<!\d){re.escape(source_id)}(?!\d)"
+
+            if re.search(pattern, str(filename)):
+
+                filename_id = source_id
+                break
 
         for table in tables:
 
@@ -344,18 +500,18 @@ def extract_products(products, requested_ids, metadata_lookup):
 
             time_col = find_column(
                 frame.columns,
-                ["g_obs_time", "g_transit_time"]
+                ["g_obs_time"]
             )
 
             mag_col = find_column(
                 frame.columns,
-                ["g_mag", "g_transit_mag"]
+                ["g_mag"]
             )
 
             if time_col is None or mag_col is None:
 
                 raise ValueError(
-                    "Could not identify Gaia G-band columns.\n"
+                    "Could not identify G-band columns.\n"
                     f"Available columns: {frame.columns.tolist()}"
                 )
 
@@ -364,41 +520,48 @@ def extract_products(products, requested_ids, metadata_lookup):
                 ["source_id"]
             )
 
-
-            if source_col is not None:
+            if (
+                source_col is not None
+                and frame[source_col].notna().any()
+            ):
 
                 frame["_source_id"] = (
                     frame[source_col].apply(normalize_id)
+                )
+
+                groups = frame.groupby(
+                    "_source_id"
                 )
 
             elif filename_id is not None:
 
                 frame["_source_id"] = filename_id
 
+                groups = frame.groupby(
+                    "_source_id"
+                )
+
             elif len(requested_ids) == 1:
 
                 frame["_source_id"] = requested_ids[0]
 
-            else:
-
-                print(
-                    "Could not determine source ID:",
-                    filename
+                groups = frame.groupby(
+                    "_source_id"
                 )
 
-                continue
+            else:
 
+                raise ValueError(
+                    "Could not identify which Gaia source "
+                    f"belongs to product {filename}."
+                )
 
-            optional_columns = {
-                "g_flux": "g_flux",
-                "g_flux_error": "g_flux_error",
-                "g_flux_over_error": "g_flux_over_error",
-                "g_n_obs": "g_n_obs"
-            }
-
-            for source_id, star in frame.groupby("_source_id"):
+            for source_id, star in groups:
 
                 source_id = str(source_id)
+
+                if source_id not in requested_set:
+                    continue
 
                 if source_id not in metadata_lookup:
                     continue
@@ -420,16 +583,21 @@ def extract_products(products, requested_ids, metadata_lookup):
                     ).to_numpy()
                 })
 
+                optional_columns = [
+                    "g_flux",
+                    "g_flux_error",
+                    "g_flux_over_error",
+                    "g_n_obs"
+                ]
 
-                for original, output in optional_columns.items():
+                for column in optional_columns:
 
-                    if original in star.columns:
+                    if column in star.columns:
 
-                        observations[output] = pd.to_numeric(
-                            star[original],
+                        observations[column] = pd.to_numeric(
+                            star[column],
                             errors="coerce"
                         ).to_numpy()
-
 
                 observations["variable_type"] = "RR Lyrae"
 
@@ -441,159 +609,133 @@ def extract_products(products, requested_ids, metadata_lookup):
                     star_metadata["period_days"]
                 )
 
-
                 observations = observations.replace(
                     [np.inf, -np.inf],
                     np.nan
                 )
 
                 observations = observations.dropna(
-                    subset=["time_days", "g_magnitude"]
+                    subset=[
+                        "time_days",
+                        "g_magnitude"
+                    ]
                 )
 
                 if observations.empty:
                     continue
 
-                observations = observations.sort_values(
-                    "time_days"
-                )
-
-                extracted.append(observations)
-
-    if not extracted:
-        return pd.DataFrame()
-
-    result = pd.concat(
-        extracted,
-        ignore_index=True
-    )
-
-    first_columns = [
-        "source_id",
-        "time_days",
-        "g_magnitude",
-        "variable_type",
-        "subtype",
-        "period_days"
-    ]
-
-    remaining_columns = [
-        column
-        for column in result.columns
-        if column not in first_columns
-    ]
-
-    result = result[
-        first_columns + remaining_columns
-    ]
-
-    return result
+                extracted.setdefault(
+                    source_id,
+                    []
+                ).append(observations)
 
 
+    final = {}
 
-def save_checkpoint(data):
+    for source_id, parts in extracted.items():
 
-    if data.empty:
-        return
-
-
-    write_header = not OUTPUT_CSV.exists()
-
-    data.to_csv(
-        OUTPUT_CSV,
-        mode="a",
-        header=write_header,
-        index=False
-    )
-
-
-
-
-def main():
-
-
-    gaia = load_gaia_candidates()
-
-    input_ids = gaia["source_id"].tolist()
-
-
-    metadata = query_subtype_metadata(input_ids)
-
-
-    missing = gaia[
-        ~gaia["source_id"].isin(metadata["source_id"])
-    ]
-
-    if not missing.empty:
-
-        missing.to_csv(
-            MISSING_CSV,
-            index=False
+        curve = pd.concat(
+            parts,
+            ignore_index=True
         )
 
-        print(
-            "\nCandidates without a confirmed RR subtype:",
-            len(missing)
+        curve = curve.drop_duplicates(
+            subset=["time_days"]
         )
 
-    metadata.to_csv(
-        METADATA_CSV,
-        index=False
-    )
+        curve = curve.sort_values(
+            "time_days"
+        )
 
-    print("\nSubtype distribution:")
+        first_columns = [
+            "source_id",
+            "time_days",
+            "g_magnitude",
+            "variable_type",
+            "subtype",
+            "period_days"
+        ]
 
-    print(
-        metadata["subtype"].value_counts()
-    )
+        remaining = [
+            column for column in curve.columns
+            if column not in first_columns
+        ]
 
-    print(
-        "\nCandidates with Gaia RR subtype:",
-        len(metadata)
-    )
+        curve = curve[
+            first_columns + remaining
+        ]
+
+        final[source_id] = curve
+
+    return final
+
+
+
+def get_completed_ids():
+
+    completed = set()
+
+    for path in CHECKPOINT_DIR.glob("source_*.csv"):
+
+        source_id = path.stem.replace(
+            "source_",
+            "",
+            1
+        )
+
+        completed.add(source_id)
+
+    if not RETRY_NO_DATA:
+
+        for path in NO_DATA_DIR.glob("source_*.json"):
+
+            source_id = path.stem.replace(
+                "source_",
+                "",
+                1
+            )
+
+            completed.add(source_id)
+
+    return completed
+
+
+
+def download_all(metadata):
 
     metadata_lookup = (
-        metadata.set_index("source_id").to_dict("index")
+        metadata.set_index("source_id")
+        .to_dict("index")
     )
 
     source_ids = metadata["source_id"].tolist()
 
+    completed_ids = get_completed_ids()
 
-    completed_ids = set()
-
-    if OUTPUT_CSV.exists():
-
-        existing = pd.read_csv(
-            OUTPUT_CSV,
-            usecols=["source_id"],
-            dtype={"source_id": "string"}
-        )
-
-        completed_ids = set(
-            existing["source_id"].dropna().tolist()
-        )
-
-        print(
-            "\nPreviously completed stars:",
-            len(completed_ids)
-        )
-
-    remaining_ids = [
-        source_id
-        for source_id in source_ids
-        if source_id not in completed_ids
+    pending_ids = [
+        sid for sid in source_ids
+        if sid not in completed_ids
     ]
 
-    print(
-        "Stars remaining to download:",
-        len(remaining_ids)
-    )
+    print("\n========================================")
+    print("RESUMABLE DOWNLOAD")
+    print("========================================")
 
-    for start in range(0, len(remaining_ids), BATCH_SIZE):
+    print("Total eligible stars:", len(source_ids))
+    print("Already completed:", len(completed_ids))
+    print("Still to download:", len(pending_ids))
+
+    failed_this_run = set()
+
+    for start in range(
+        0,
+        len(pending_ids),
+        BATCH_SIZE
+    ):
 
         batch_number = start // BATCH_SIZE + 1
 
-        batch_ids = remaining_ids[
+        batch_ids = pending_ids[
             start:start + BATCH_SIZE
         ]
 
@@ -602,133 +744,311 @@ def main():
             f"({len(batch_ids)} stars) =========="
         )
 
-        products = download_batch(batch_ids)
-
-        if not products:
-            print("No products returned.")
-            continue
-
-        print(
-            "DataLink products received:",
-            len(products)
+        products, transport_failed = request_products(
+            batch_ids
         )
 
-        observations = extract_products(
+
+        extracted = extract_products(
             products,
             batch_ids,
             metadata_lookup
         )
 
-        if observations.empty:
 
-            print("No usable observations in this batch.")
+        for source_id, observations in extracted.items():
 
-        else:
-
-            save_checkpoint(observations)
-
-            print(
-                "Stars extracted:",
-                observations["source_id"].nunique()
+            save_source_checkpoint(
+                source_id,
+                observations
             )
 
+
+        for source_id in batch_ids:
+
+            if source_id in extracted:
+                continue
+
+            if source_id in transport_failed:
+
+                failed_this_run.add(source_id)
+
+                print(
+                    "Will retry on the next program run:",
+                    source_id
+                )
+
+                continue
+
             print(
-                "Observations extracted:",
-                len(observations)
+                "Checking missing star individually:",
+                source_id
             )
+
+            single_products, single_failed = request_products(
+                [source_id]
+            )
+
+            if source_id in single_failed:
+
+                failed_this_run.add(source_id)
+
+                continue
+
+            single_extracted = extract_products(
+                single_products,
+                [source_id],
+                metadata_lookup
+            )
+
+            if source_id in single_extracted:
+
+                save_source_checkpoint(
+                    source_id,
+                    single_extracted[source_id]
+                )
+
+            else:
+
+                mark_no_data(
+                    source_id,
+                    "No usable G-band epoch observations returned."
+                )
+
+                print(
+                    "No usable observations:",
+                    source_id
+                )
+
+        completed_count = len(get_completed_ids())
+
+        print(
+            f"\nOverall progress: "
+            f"{completed_count}/{len(source_ids)}"
+        )
 
         time.sleep(2)
 
-    if not OUTPUT_CSV.exists():
+    return failed_this_run
 
-        raise RuntimeError(
-            "No light curves were downloaded. "
-            "Check the DataLink errors."
+
+
+def assemble_final_dataset(metadata):
+
+    print("\nRebuilding combined dataset...")
+
+    checkpoint_files = sorted(
+        CHECKPOINT_DIR.glob("source_*.csv")
+    )
+
+    parts = []
+
+    for path in checkpoint_files:
+
+        try:
+
+            frame = pd.read_csv(
+                path,
+                dtype={"source_id": "string"}
+            )
+
+            if not frame.empty:
+                parts.append(frame)
+
+        except Exception as error:
+
+            print(
+                "Could not read checkpoint:",
+                path,
+                error
+            )
+
+    if parts:
+
+        observations = pd.concat(
+            parts,
+            ignore_index=True
         )
 
-    observations = pd.read_csv(
-        OUTPUT_CSV,
-        dtype={"source_id": "string"}
-    )
-
-
-    observations = observations.drop_duplicates(
-        subset=["source_id", "time_days"]
-    )
-
-    observations.to_csv(
-        OUTPUT_CSV,
-        index=False
-    )
-
-    summary = (
-        observations
-        .groupby(
-            [
+        observations = observations.drop_duplicates(
+            subset=[
                 "source_id",
-                "variable_type",
-                "subtype",
-                "period_days"
-            ],
-            dropna=False
+                "time_days"
+            ]
         )
-        .agg(
-            n_observations=("g_magnitude", "count"),
-            first_observation=("time_days", "min"),
-            last_observation=("time_days", "max")
+
+        observations = observations.sort_values(
+            ["source_id", "time_days"]
         )
-        .reset_index()
+
+        atomic_save_csv(
+            observations,
+            FINAL_CSV
+        )
+
+        summary = (
+            observations
+            .groupby(
+                [
+                    "source_id",
+                    "variable_type",
+                    "subtype",
+                    "period_days"
+                ],
+                dropna=False
+            )
+            .agg(
+                n_observations=("g_magnitude", "count"),
+                first_observation=("time_days", "min"),
+                last_observation=("time_days", "max")
+            )
+            .reset_index()
+        )
+
+        atomic_save_csv(
+            summary,
+            SUMMARY_CSV
+        )
+
+        successful_ids = set(
+            observations["source_id"].dropna()
+        )
+
+        print("\nTotal observations:", len(observations))
+
+    else:
+
+        successful_ids = set()
+
+        print("No completed light curves yet.")
+
+    no_data_ids = {
+        path.stem.replace("source_", "", 1)
+        for path in NO_DATA_DIR.glob("source_*.json")
+    }
+
+    status_rows = []
+
+    for source_id in metadata["source_id"]:
+
+        if source_id in successful_ids:
+            status = "DOWNLOADED"
+
+        elif source_id in no_data_ids:
+            status = "NO_USABLE_DATA"
+
+        else:
+            status = "PENDING_OR_FAILED"
+
+        status_rows.append({
+            "source_id": source_id,
+            "variable_type": "RR Lyrae",
+            "subtype": metadata.loc[
+                metadata["source_id"] == source_id,
+                "subtype"
+            ].iloc[0],
+            "status": status
+        })
+
+    status_df = pd.DataFrame(status_rows)
+
+    atomic_save_csv(
+        status_df,
+        STATUS_CSV
     )
 
-    summary.to_csv(
-        SUMMARY_CSV,
-        index=False
-    )
+    print("\n========== FINAL STATUS ==========")
 
+    print(status_df["status"].value_counts())
 
-    successful_ids = set(
-        observations["source_id"].dropna().tolist()
-    )
+    print("\nFiles available:")
 
-    no_curve_ids = [
-        source_id
-        for source_id in source_ids
-        if source_id not in successful_ids
-    ]
-
-    pd.DataFrame({
-        "source_id": sorted(set(no_curve_ids))
-    }).to_csv(
-        FAILED_CSV,
-        index=False
-    )
-
-    print("\n========================================")
-    print("DOWNLOAD FINISHED")
-    print("========================================")
-
-    print("Gaia candidates:", len(input_ids))
-    print("Confirmed RR subtype records:", len(metadata))
-    print("Stars with usable light curves:", len(successful_ids))
-    print("Stars without usable curves:", len(no_curve_ids))
-    print("Total observations:", len(observations))
-
-    print("\nSubtype counts in downloaded data:")
-
-    print(
-        observations.groupby(
-            ["variable_type", "subtype"]
-        )["source_id"].nunique()
-    )
-
-    print("\nFiles saved:")
-
-    print(OUTPUT_CSV.resolve())
-    print(METADATA_CSV.resolve())
+    print(FINAL_CSV.resolve())
     print(SUMMARY_CSV.resolve())
-    print(FAILED_CSV.resolve())
+    print(STATUS_CSV.resolve())
+    print(CHECKPOINT_DIR.resolve())
 
-    print("\n========================================")
+
+
+def main():
+
+    try:
+
+        candidate_ids = load_candidates()
+
+        metadata = load_subtype_metadata(
+            candidate_ids
+        )
+
+        if metadata.empty:
+
+            raise RuntimeError(
+                "No confirmed RR Lyrae subtype records found."
+            )
+
+
+        metadata = (
+            metadata.set_index("source_id")
+            .reindex([
+                sid for sid in candidate_ids
+                if sid in set(metadata["source_id"])
+            ])
+            .reset_index()
+        )
+
+        metadata = metadata.dropna(
+            subset=["source_id", "subtype"]
+        )
+
+        print("\nSubtype distribution:")
+
+        print(
+            metadata["subtype"].value_counts()
+        )
+
+        print(
+            "\nEligible RR Lyrae:",
+            len(metadata)
+        )
+
+        download_all(metadata)
+
+    except KeyboardInterrupt:
+
+        print("\n\nProgram interrupted by user.")
+
+        print(
+            "Your completed source checkpoints have been preserved."
+        )
+
+    finally:
+
+
+        if METADATA_CACHE.exists():
+
+            try:
+
+                metadata = pd.read_csv(
+                    METADATA_CACHE,
+                    dtype={"source_id": "string"}
+                )
+
+                if not metadata.empty:
+
+                    metadata = metadata[
+                        metadata["subtype"].isin(
+                            VALID_SUBTYPES
+                        )
+                    ]
+
+                    assemble_final_dataset(metadata)
+
+            except Exception as error:
+
+                print(
+                    "Could not rebuild final dataset:",
+                    error
+                )
 
 
 if __name__ == "__main__":
