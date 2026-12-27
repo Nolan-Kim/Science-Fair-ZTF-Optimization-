@@ -6,55 +6,34 @@ from dask.distributed import Client
 
 def main():
 
+
+
     gaia = pd.read_csv("gaia_rrlyrae.csv")
 
-    gaia.columns = gaia.columns.str.strip().str.lower()
 
-    required = ["source_id", "ra", "dec"]
+    required = [
+        "source_id",
+        "ra",
+        "dec",
+        "pmra",
+        "pmdec",
+        "classifier_best_class_name",
+        "classifier_best_class_prob"
+    ]
 
     for col in required:
         if col not in gaia.columns:
-            raise ValueError(
-                f"Missing column: {col}. "
-                f"Available columns: {gaia.columns.tolist()}"
-            )
+            raise ValueError(f"Missing column: {col}")
 
-    gaia = gaia.dropna(subset=["source_id", "ra", "dec"])
-
-    gaia["ra"] = pd.to_numeric(gaia["ra"])
-    gaia["dec"] = pd.to_numeric(gaia["dec"])
-
-  
-    class_col = next(
-        (
-            c for c in [
-                "classifier_best_class_name",
-                "best_class_name"
-            ]
-            if c in gaia.columns
-        ),
-        None
-    )
-
-    if class_col:
-        gaia = gaia[
-            gaia[class_col].astype(str).str.upper() == "RR"
-        ].copy()
-
-
-    if "classifier_name" in gaia.columns:
-        if "Ovr" in gaia["classifier_name"].values:
-            gaia = gaia[
-                gaia["classifier_name"] == "Ovr"
-            ].copy()
-
-    print("Gaia candidates:", len(gaia))
-    print("Duplicate source IDs:", gaia["source_id"].duplicated().sum())
-
-    gaia = gaia.drop_duplicates(subset="source_id")
+    if not (gaia["classifier_best_class_name"] == "RR").all():
+        raise ValueError("The file contains unexpected class labels.")
 
 
     gaia["variable_type"] = "RR"
+
+    print("Gaia stars loaded:", len(gaia))
+    print("Preparing Gaia spatial catalog...")
+
 
     gaia_catalog = lsdb.from_dataframe(
         gaia,
@@ -64,69 +43,87 @@ def main():
         margin_threshold=5.0
     )
 
+
     ztf_catalog = lsdb.open_catalog(
         "s3://ipac-irsa-ztf/ztf/enhanced/dr24/lc/hats",
+
         columns=[
             "objectid",
             "objra",
             "objdec",
             "filterid",
-            "nepochs",
-            "lightcurve"
+            "nepochs"
         ]
     )
+
+    print("ZTF catalog opened.")
+
 
     ztf_r = ztf_catalog.query("filterid == 2")
 
 
-    print("\nPreparing Gaia-ZTF cross-match...")
+
+    print("Starting cross-match...")
+
 
     matched_catalog = gaia_catalog.crossmatch(
         ztf_r,
+
         n_neighbors=1,
-        radius_arcsec=1.0
+        radius_arcsec=1.0,
+
+
+        how="left",
+
+        suffixes=("_gaia", "_ztf")
     )
 
     with Client(
         processes=False,
         n_workers=1,
         threads_per_worker=2,
-        dashboard_address=None
+        dashboard_address=":8790"
     ):
         matches = matched_catalog.compute()
 
-    print("\nMatching complete.")
-    print("Matched ZTF objects:", len(matches))
 
-    print("\nAvailable output columns:")
+
+    print("\nCross-match completed.")
+
+    print("Output columns:")
     print(matches.columns.tolist())
 
-    matches.to_parquet("rrlyrae_ztf_matches.parquet")
+    objectid_col = next(
+        (c for c in matches.columns if c.startswith("objectid")),
+        None
+    )
 
-    useful_columns = [
-        "source_id",
-        "variable_type",
-        "ra",
-        "dec",
-        "objectid",
-        "objra",
-        "objdec",
-        "filterid",
-        "nepochs",
-        "_dist_arcsec"
+    if objectid_col is None:
+        raise RuntimeError("Could not find the ZTF object ID column.")
+
+    number_matched = matches[objectid_col].notna().sum()
+    number_unmatched = len(matches) - number_matched
+
+    print("\nGaia candidates:", len(gaia))
+    print("ZTF matches:", number_matched)
+    print("Unmatched Gaia stars:", number_unmatched)
+
+    matches.to_parquet(
+        "rrlyrae_ztf_matches.parquet",
+        index=False
+    )
+
+    summary_columns = [
+        c for c in matches.columns
+        if "lightcurve" not in c.lower()
     ]
 
-    available = [
-        c for c in useful_columns
-        if c in matches.columns
-    ]
-
-    matches[available].to_csv(
+    matches[summary_columns].to_csv(
         "rrlyrae_ztf_match_summary.csv",
         index=False
     )
 
-    print("\nSaved:")
+    print("\nSuccessfully saved:")
     print("rrlyrae_ztf_matches.parquet")
     print("rrlyrae_ztf_match_summary.csv")
 
