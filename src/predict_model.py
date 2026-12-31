@@ -6,6 +6,12 @@ import joblib
 import numpy as np
 import pandas as pd
 
+from sklearn.metrics import (
+    accuracy_score,
+    classification_report,
+    confusion_matrix
+)
+
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_DIR / "new_data"
@@ -168,12 +174,138 @@ def extract_star_features(group):
     return features
 
 
+def get_actual_class(group):
+    """
+    Retrieve the actual classification for one star.
+
+    Returns None if variable_type is missing or empty.
+    Raises an error if one star has conflicting labels.
+    """
+
+    if "variable_type" not in group.columns:
+        return None
+
+    labels = (
+        group["variable_type"]
+        .dropna()
+        .astype(str)
+        .str.strip()
+        .str.upper()
+    )
+
+    labels = labels[labels != ""].unique()
+
+    if len(labels) == 0:
+        return None
+
+    if len(labels) > 1:
+        raise ValueError(
+            f"Conflicting variable_type labels for source_id "
+            f"{group['source_id'].iloc[0]}: {list(labels)}"
+        )
+
+    return labels[0]
+
+
+def evaluate_predictions(results, classes):
+    """
+    Compare predicted classifications against actual classifications.
+    Only stars with known actual labels are included.
+    """
+
+    labeled = results.dropna(subset=["actual_class"]).copy()
+
+    if labeled.empty:
+        print("\nNo actual classifications found.")
+        print("Evaluation metrics were not calculated.")
+        return
+
+    unknown_labels = sorted(
+        set(labeled["actual_class"]) - set(classes)
+    )
+
+    if unknown_labels:
+        raise ValueError(
+            "The input contains actual classifications not "
+            f"present in the trained model: {unknown_labels}"
+        )
+
+    labeled["correct"] = (
+        labeled["actual_class"] == labeled["predicted_class"]
+    )
+
+    accuracy = accuracy_score(
+        labeled["actual_class"],
+        labeled["predicted_class"]
+    )
+
+    print("\n" + "=" * 55)
+    print("MODEL EVALUATION")
+    print("=" * 55)
+
+    print(f"Stars evaluated: {len(labeled):,}")
+    print(f"Correct predictions: {labeled['correct'].sum():,}")
+    print(f"Incorrect predictions: {(~labeled['correct']).sum():,}")
+    print(f"Accuracy: {accuracy:.4f} ({accuracy * 100:.2f}%)")
+
+    print("\nClassification report:")
+    print(
+        classification_report(
+            labeled["actual_class"],
+            labeled["predicted_class"],
+            labels=classes,
+            zero_division=0
+        )
+    )
+
+    matrix = confusion_matrix(
+        labeled["actual_class"],
+        labeled["predicted_class"],
+        labels=classes
+    )
+
+    matrix_df = pd.DataFrame(
+        matrix,
+        index=[f"Actual {c}" for c in classes],
+        columns=[f"Predicted {c}" for c in classes]
+    )
+
+    print("Confusion matrix:")
+    print(matrix_df)
+
+    print("\nPer-class accuracy:")
+
+    for class_name in classes:
+        class_rows = labeled[
+            labeled["actual_class"] == class_name
+        ]
+
+        if len(class_rows) == 0:
+            continue
+
+        class_accuracy = class_rows["correct"].mean()
+
+        print(
+            f"{class_name}: {class_accuracy:.2%} "
+            f"({class_rows['correct'].sum()}/{len(class_rows)})"
+        )
+
+
 def main():
+
+    if len(sys.argv) > 2:
+        raise ValueError(
+            "Provide only one input CSV file."
+        )
+
     input_path = (
         Path(sys.argv[1])
-        if len(sys.argv) > 1
+        if len(sys.argv) == 2
         else DEFAULT_INPUT
     )
+
+    if not input_path.is_absolute():
+        input_path = PROJECT_DIR / input_path
 
     if not MODEL_PATH.exists():
         raise FileNotFoundError(
@@ -191,7 +323,9 @@ def main():
 
     model = saved_model["pipeline"]
     feature_columns = saved_model["feature_columns"]
-    classes = saved_model["classes"]
+
+    # predict_proba columns follow model.classes_ order.
+    classes = list(model.classes_)
 
     print("Loading Gaia DR4 observations...")
 
@@ -230,10 +364,20 @@ def main():
     print(f"Observation rows: {len(df):,}")
     print(f"Unique stars: {df['source_id'].nunique():,}")
 
+    has_labels = "variable_type" in df.columns
+
+    if has_labels:
+        print("Actual classifications found: yes")
+    else:
+        print("Actual classifications found: no")
+        print("Predictions will not be evaluated.")
+
     star_features = []
+    actual_classes = []
     skipped = 0
 
     for source_id, group in df.groupby("source_id"):
+
         features = extract_star_features(group)
 
         if features is None:
@@ -242,6 +386,10 @@ def main():
 
         features["source_id"] = source_id
         star_features.append(features)
+
+        actual_classes.append(
+            get_actual_class(group)
+        )
 
     if not star_features:
         raise ValueError(
@@ -260,16 +408,23 @@ def main():
     print(f"Stars ready for prediction: {len(X):,}")
     print(f"Stars skipped: {skipped:,}")
 
-    print("Classifying stars...")
+    print("\nClassifying stars...")
 
     predictions = model.predict(X)
     probabilities = model.predict_proba(X)
 
     results = pd.DataFrame({
         "source_id": feature_df["source_id"].values,
+        "actual_class": actual_classes,
         "predicted_class": predictions,
         "confidence": probabilities.max(axis=1)
     })
+
+    results["correct"] = np.where(
+        results["actual_class"].notna(),
+        results["actual_class"] == results["predicted_class"],
+        pd.NA
+    )
 
     for i, class_name in enumerate(classes):
         results[f"probability_{class_name}"] = probabilities[:, i]
@@ -284,6 +439,8 @@ def main():
 
     print("\nPrediction counts:")
     print(results["predicted_class"].value_counts())
+
+    evaluate_predictions(results, classes)
 
     print(f"\nResults saved to: {OUTPUT_PATH}")
 
