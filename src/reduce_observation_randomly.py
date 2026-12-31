@@ -1,4 +1,3 @@
-
 import argparse
 from pathlib import Path
 from datetime import datetime
@@ -6,12 +5,10 @@ from datetime import datetime
 import pandas as pd
 import numpy as np
 
-#NOTE: run as command python src/reduce_observations.py --input new_data/cepheid.csv --percent 50
 
-#gaia dr4 randomly reduces data to percentage
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 
-#required Gaia DR4 columns
+# Required Gaia DR4 columns
 REQUIRED_COLUMNS = [
     "solution_id",
     "source_id",
@@ -35,20 +32,23 @@ REQUIRED_COLUMNS = [
     "transit_acq_flags",
     "transit_proc_flags",
     "phot_ccd_proc_flags",
-    "xp_ccd_info_flags"
+    "xp_ccd_info_flags",
+    "variable_type"
 ]
+
+VALID_CLASSES = {
+    "CEPHEID",
+    "RR_LYRAE",
+    "ECLIPSING_BINARY"
+}
 
 
 def generate_unique_output_path(input_path, percent):
-    """
-    Generates a unique output filename.
-    Never overwrites a previous experiment.
-    """
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
     base_name = (
-        f"{input_path.stem}_reduced_{percent}pct_{timestamp}"
+        f"{input_path.stem}_reduced_{percent:g}pct_{timestamp}"
     )
 
     output_path = input_path.parent / f"{base_name}.csv"
@@ -74,6 +74,9 @@ def reduce_observations(
 
     input_path = Path(input_path)
 
+    if not input_path.is_absolute():
+        input_path = PROJECT_DIR / input_path
+
     if not input_path.exists():
         raise FileNotFoundError(
             f"Input file not found: {input_path}"
@@ -96,9 +99,8 @@ def reduce_observations(
     print(f"Removal percentage: {removal_percent}%")
     print(f"Minimum retained rows per star: {min_observations}")
 
-    #load data
-
-    print("\nLoading CSV...")
+    # Load merged dataset
+    print("\nLoading merged CSV...")
 
     df = pd.read_csv(
         input_path,
@@ -112,7 +114,7 @@ def reduce_observations(
 
     if missing_columns:
         raise ValueError(
-            "Missing required Gaia DR4 columns:\n"
+            "Missing required columns:\n"
             + ", ".join(missing_columns)
         )
 
@@ -121,19 +123,60 @@ def reduce_observations(
             "CSV contains missing source_id values."
         )
 
-    original_rows = len(df)
+    # Standardize and validate classification labels
+    df["variable_type"] = (
+        df["variable_type"]
+        .astype("string")
+        .str.strip()
+        .str.upper()
+    )
 
+    if df["variable_type"].isna().any():
+        raise ValueError(
+            "CSV contains missing variable_type values."
+        )
+
+    invalid_classes = (
+        set(df["variable_type"].unique()) - VALID_CLASSES
+    )
+
+    if invalid_classes:
+        raise ValueError(
+            f"Unknown variable_type values: {invalid_classes}"
+        )
+
+    # Verify that each star has exactly one classification
+    classes_per_star = (
+        df.groupby("source_id")["variable_type"].nunique()
+    )
+
+    conflicting_stars = classes_per_star[
+        classes_per_star > 1
+    ]
+
+    if len(conflicting_stars) > 0:
+        raise ValueError(
+            f"{len(conflicting_stars)} stars have conflicting "
+            "variable_type labels."
+        )
+
+    original_rows = len(df)
     unique_stars = df["source_id"].nunique()
 
     print(f"Total observations: {original_rows:,}")
     print(f"Unique stars: {unique_stars:,}")
 
-    #randomly reduce observations
+    print("\nStars by classification:")
 
+    for star_type, count in (
+        df.groupby("variable_type")["source_id"].nunique().items()
+    ):
+        print(f"{star_type}: {count:,}")
+
+    # Randomly reduce observations independently for each star
     rng = np.random.default_rng(seed)
 
     retained_indices = []
-
     star_statistics = []
 
     print("\nReducing observations for individual stars...")
@@ -145,12 +188,10 @@ def reduce_observations(
 
         original_count = len(group)
 
-        #calculate how many observations to remove
         requested_remove = int(
             round(original_count * removal_percent / 100)
         )
 
-        #retain at least the specified minimum,
         maximum_remove = max(
             0,
             original_count - min(
@@ -166,34 +207,31 @@ def reduce_observations(
 
         retained_count = original_count - actual_remove
 
-        #randomly select the observations to retain
         selected_positions = rng.choice(
             original_count,
             size=retained_count,
             replace=False
         )
 
-        selected_indices = group.index[
-            selected_positions
-        ]
+        selected_indices = group.index[selected_positions]
 
         retained_indices.extend(selected_indices.tolist())
 
         star_statistics.append({
             "source_id": source_id,
+            "variable_type": group["variable_type"].iloc[0],
             "original_observations": original_count,
             "removed_observations": actual_remove,
             "retained_observations": retained_count
         })
 
-    #create reduced dataset
+    # Create reduced dataset
     reduced_df = df.loc[retained_indices].copy()
 
     # Restore original ordering
     reduced_df.sort_index(inplace=True)
 
-    #generate unique output
-
+    # Generate unique output
     output_path = generate_unique_output_path(
         input_path,
         removal_percent
@@ -204,8 +242,7 @@ def reduce_observations(
         index=False
     )
 
-    #statistics
-
+    # Calculate statistics
     removed_rows = original_rows - len(reduced_df)
 
     actual_percentage = (
@@ -226,15 +263,22 @@ def reduce_observations(
 
     print(f"\nStars processed: {unique_stars:,}")
 
-    print("\nObservations per star:")
-    print(
-        stats_df["original_observations"].describe()
-    )
+    print("\nReduced observations by classification:")
 
-    print("\nReduced observations per star:")
-    print(
-        stats_df["retained_observations"].describe()
-    )
+    for star_type, group in stats_df.groupby("variable_type"):
+
+        print(f"\n{star_type}")
+        print(
+            f"Stars: {len(group):,}"
+        )
+        print(
+            f"Average original observations: "
+            f"{group['original_observations'].mean():.2f}"
+        )
+        print(
+            f"Average retained observations: "
+            f"{group['retained_observations'].mean():.2f}"
+        )
 
     print("\nNew CSV saved to:")
     print(output_path)
@@ -242,14 +286,12 @@ def reduce_observations(
     return output_path
 
 
-#command line interface
-
 if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(
         description=(
             "Randomly reduce Gaia DR4 observations "
-            "for each individual source_id."
+            "for each star in a merged, labelled CSV."
         )
     )
 
@@ -257,7 +299,7 @@ if __name__ == "__main__":
         "--input",
         type=str,
         required=True,
-        help="Path to the original Gaia DR4 CSV."
+        help="Path to the merged Gaia DR4 CSV."
     )
 
     parser.add_argument(
@@ -278,10 +320,7 @@ if __name__ == "__main__":
         "--seed",
         type=int,
         default=None,
-        help=(
-            "Optional random seed. "
-            "Use the same seed to reproduce a reduction."
-        )
+        help="Optional random seed for reproducibility."
     )
 
     args = parser.parse_args()
