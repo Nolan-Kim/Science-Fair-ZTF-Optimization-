@@ -104,6 +104,7 @@ def merge_csvs(input_files):
             f"\n{len(conflicting_stars)} source_id values appear "
             "in multiple classification files.\n"
             "Resolve these conflicts before merging."
+            f"includes stars {conflicting_stars}"
         )
 
     if "transit_id" in merged_df.columns:
