@@ -8,7 +8,7 @@ import numpy as np
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 
-# Required Gaia DR4 columns
+#required Gaia DR4 columns
 REQUIRED_COLUMNS = [
     "solution_id",
     "source_id",
@@ -99,7 +99,7 @@ def reduce_observations(
     print(f"Removal percentage: {removal_percent}%")
     print(f"Minimum retained rows per star: {min_observations}")
 
-    # Load merged dataset
+    #load merged dataset
     print("\nLoading merged CSV...")
 
     df = pd.read_csv(
@@ -123,7 +123,7 @@ def reduce_observations(
             "CSV contains missing source_id values."
         )
 
-    # Standardize and validate classification labels
+    #standardize and validate classification labels
     df["variable_type"] = (
         df["variable_type"]
         .astype("string")
@@ -145,7 +145,7 @@ def reduce_observations(
             f"Unknown variable_type values: {invalid_classes}"
         )
 
-    # Verify that each star has exactly one classification
+    #verify that each star has exactly one classification
     classes_per_star = (
         df.groupby("source_id")["variable_type"].nunique()
     )
@@ -173,7 +173,7 @@ def reduce_observations(
     ):
         print(f"{star_type}: {count:,}")
 
-    # Randomly reduce observations independently for each star
+    #randomly reduce observations independently for each star
     rng = np.random.default_rng(seed)
 
     retained_indices = []
@@ -225,13 +225,13 @@ def reduce_observations(
             "retained_observations": retained_count
         })
 
-    # Create reduced dataset
+    #create reduced dataset
     reduced_df = df.loc[retained_indices].copy()
 
-    # Restore original ordering
+    #restore original ordering
     reduced_df.sort_index(inplace=True)
 
-    # Generate unique output
+    #generate unique output
     output_path = generate_unique_output_path(
         input_path,
         removal_percent
@@ -242,7 +242,7 @@ def reduce_observations(
         index=False
     )
 
-    # Calculate statistics
+    #calculate statistics
     removed_rows = original_rows - len(reduced_df)
 
     actual_percentage = (

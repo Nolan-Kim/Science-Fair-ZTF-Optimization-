@@ -17,6 +17,9 @@ from sklearn.metrics import (
 from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 
+from features import build_feature_table
+
+
 warnings.filterwarnings("ignore")
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
@@ -28,7 +31,10 @@ MODEL_DIR.mkdir(parents=True, exist_ok=True)
 DATA_FILES = {
     "CEPHEID": DATA_DIR / "cepheid.csv",
     "RR_LYRAE": DATA_DIR / "rr_lyrae.csv",
-    "ECLIPSING_BINARY": DATA_DIR / "eclipsing_binary.csv"
+    "ECLIPSING_BINARY": DATA_DIR / "eclipsing_binary.csv",
+    "MIRA": DATA_DIR / "mira.csv",
+    "ELLIPSOIDAL": DATA_DIR / "ellipsoidal.csv",
+    "ROTATIONAL": DATA_DIR / "rotational.csv"
 }
 
 MIN_G_OBSERVATIONS = 5
@@ -128,175 +134,7 @@ def load_data():
     return datasets
 
 
-def summarize_band(
-    group,
-    band,
-    time_column,
-    magnitude_column,
-    flux_column,
-    error_column,
-    snr_column
-):
-    features = {}
-
-    suffixes = [
-        "mean",
-        "median",
-        "std",
-        "min",
-        "max",
-        "amplitude",
-        "robust_amplitude",
-        "skewness",
-        "kurtosis",
-        "observation_count",
-        "time_baseline",
-        "median_time_gap",
-        "trend",
-        "flux_mean",
-        "flux_std",
-        "flux_error_mean",
-        "snr_mean"
-    ]
-
-    for suffix in suffixes:
-        features[f"{band}_{suffix}"] = np.nan
-
-    measurements = group[
-        [time_column, magnitude_column]
-    ].dropna()
-
-    measurements = measurements.sort_values(time_column)
-
-    if len(measurements) < 3:
-        return features
-
-    time = measurements[time_column].to_numpy(dtype=float)
-    magnitude = measurements[magnitude_column].to_numpy(dtype=float)
-
-    features[f"{band}_mean"] = np.mean(magnitude)
-    features[f"{band}_median"] = np.median(magnitude)
-    features[f"{band}_std"] = np.std(magnitude)
-    features[f"{band}_min"] = np.min(magnitude)
-    features[f"{band}_max"] = np.max(magnitude)
-    features[f"{band}_amplitude"] = np.ptp(magnitude)
-
-    features[f"{band}_robust_amplitude"] = (
-        np.percentile(magnitude, 95)
-        - np.percentile(magnitude, 5)
-    )
-
-    features[f"{band}_skewness"] = pd.Series(
-        magnitude
-    ).skew()
-
-    features[f"{band}_kurtosis"] = pd.Series(
-        magnitude
-    ).kurtosis()
-
-    features[f"{band}_observation_count"] = len(magnitude)
-    features[f"{band}_time_baseline"] = np.ptp(time)
-
-    if len(time) > 1:
-        features[f"{band}_median_time_gap"] = np.median(
-            np.diff(time)
-        )
-
-    if np.ptp(time) > 0:
-        features[f"{band}_trend"] = np.polyfit(
-            time - np.mean(time),
-            magnitude,
-            1
-        )[0]
-
-    for column, feature_name in [
-        (flux_column, "flux"),
-        (error_column, "flux_error"),
-        (snr_column, "snr")
-    ]:
-        values = pd.to_numeric(
-            group[column],
-            errors="coerce"
-        ).dropna()
-
-        values = values[np.isfinite(values)]
-
-        if len(values) > 0:
-            if feature_name == "flux":
-                features[f"{band}_flux_mean"] = values.mean()
-                features[f"{band}_flux_std"] = values.std()
-
-            elif feature_name == "flux_error":
-                features[f"{band}_flux_error_mean"] = values.mean()
-
-            elif feature_name == "snr":
-                features[f"{band}_snr_mean"] = values.mean()
-
-    return features
-
-
-def extract_star_features(group):
-    features = {}
-
-    bands = [
-        (
-            "g",
-            "g_obs_time",
-            "g_mag",
-            "g_flux",
-            "g_flux_error",
-            "g_flux_over_error"
-        ),
-        (
-            "bp",
-            "bp_obs_time",
-            "bp_mag",
-            "bp_flux",
-            "bp_flux_error",
-            "bp_flux_over_error"
-        ),
-        (
-            "rp",
-            "rp_obs_time",
-            "rp_mag",
-            "rp_flux",
-            "rp_flux_error",
-            "rp_flux_over_error"
-        )
-    ]
-
-    for band, time, magnitude, flux, error, snr in bands:
-        band_features = summarize_band(
-            group,
-            band,
-            time,
-            magnitude,
-            flux,
-            error,
-            snr
-        )
-
-        if band == "g":
-            if (
-                pd.isna(band_features["g_observation_count"])
-                or band_features["g_observation_count"]
-                < MIN_G_OBSERVATIONS
-            ):
-                return None
-
-        features.update(band_features)
-
-    g_n_obs = group["g_n_obs"].dropna()
-
-    if len(g_n_obs) > 0:
-        features["g_n_obs_mean"] = g_n_obs.mean()
-        features["g_n_obs_std"] = g_n_obs.std()
-
-    return features
-
-
 def build_star_dataset(datasets):
-    all_stars = []
     class_source_ids = {}
 
     for label, df in datasets.items():
@@ -318,38 +156,70 @@ def build_star_dataset(datasets):
 
     if ambiguous_ids:
         print(
-            f"\nExcluding {len(ambiguous_ids)} "
+            f"\nExcluding {len(ambiguous_ids):,} "
             "ambiguous source IDs"
         )
+
+    all_stars = []
 
     for label, df in datasets.items():
         print(f"\nExtracting features for {label}")
 
         df = df[
             ~df["source_id"].isin(ambiguous_ids)
-        ]
+        ].copy()
 
-        usable_stars = 0
+        features = build_feature_table(df)
 
-        for source_id, group in df.groupby("source_id"):
-            features = extract_star_features(group)
+        if features.empty:
+            print("No usable stars found.")
+            continue
 
-            if features is None:
-                continue
+        features["g_n_observations"] = pd.to_numeric(
+            features["g_n_observations"],
+            errors="coerce"
+        )
 
-            features["source_id"] = source_id
-            features["variable_type"] = label
+        features = features[
+            features["g_n_observations"] >= MIN_G_OBSERVATIONS
+        ].copy()
 
-            all_stars.append(features)
-            usable_stars += 1
+        features["variable_type"] = label
 
-        print(f"Usable stars: {usable_stars:,}")
+        all_stars.append(features)
 
-    dataset = pd.DataFrame(all_stars)
+        period_count = features["period_days"].notna().sum()
+        quality_count = (features["period_quality"] == 1).sum()
+        fourier_count = features["fourier_mean"].notna().sum()
+
+        print(f"Usable stars: {len(features):,}")
+        print(f"Stars with estimated periods: {period_count:,}")
+        print(f"Stars passing period quality check: {quality_count:,}")
+        print(f"Stars with Fourier features: {fourier_count:,}")
+
+    if not all_stars:
+        raise ValueError(
+            "No usable stars found. Check your photometry files."
+        )
+
+    dataset = pd.concat(
+        all_stars,
+        ignore_index=True
+    )
+
+    dataset = dataset.replace(
+        [np.inf, -np.inf],
+        np.nan
+    )
+
+    dataset = dataset.drop_duplicates(
+        subset=["source_id"],
+        keep=False
+    )
 
     if dataset.empty:
         raise ValueError(
-            "No usable stars found. Check your photometry files."
+            "No stars remain after feature extraction."
         )
 
     print("\nFinal class counts")
@@ -374,10 +244,12 @@ def train_model(dataset):
 
     class_counts = y.value_counts()
 
-    if len(class_counts) != 3 or class_counts.min() < 2:
+    missing_classes = set(DATA_FILES) - set(class_counts.index)
+
+    if missing_classes or class_counts.min() < 2:
         raise ValueError(
-            "Each of the three classes needs at least "
-            "two usable stars."
+            f"Every configured class needs at least two usable stars. "
+            f"Missing classes: {sorted(missing_classes)}"
         )
 
     X_train, X_test, y_train, y_test = train_test_split(
@@ -410,6 +282,9 @@ def train_model(dataset):
     model.fit(X_train, y_train)
 
     predictions = model.predict(X_test)
+    probabilities = model.predict_proba(X_test)
+
+    confidence = np.max(probabilities, axis=1)
 
     accuracy = accuracy_score(y_test, predictions)
 
@@ -424,6 +299,7 @@ def train_model(dataset):
         classification_report(
             y_test,
             predictions,
+            labels=model.classes_,
             zero_division=0
         )
     )
@@ -494,11 +370,11 @@ def train_model(dataset):
     plt.close()
 
     results = pd.DataFrame({
-        "source_id": dataset.loc[
-            X_test.index, "source_id"
-        ],
-        "actual_class": y_test,
-        "predicted_class": predictions
+        "source_id": dataset.loc[X_test.index, "source_id"].values,
+        "actual_class": y_test.values,
+        "predicted_class": predictions,
+        "confidence": confidence,
+        "correct": y_test.values == predictions
     })
 
     results.to_csv(

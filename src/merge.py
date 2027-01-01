@@ -1,22 +1,23 @@
-
 from pathlib import Path
 from datetime import datetime
 import argparse
 
 import pandas as pd
-"""NOTE: command is python src/merge.py `
-    --cepheid new_data/cepheids_dr4.csv `
-    --rr-lyrae new_data/rrlyrae_download.csv `
-    --eclipsing-binary new_data/eclipsing_stars.csv"""
+"""
+NOTE: python src/merge.py `
+    --cepheid new_data/cepheid.csv `
+    --rr-lyrae new_data/rr_lyrae.csv `
+    --eclipsing-binary new_data/eclipsing_binary.csv `
+    --mira new_data/mira.csv `
+    --ellipsoidal new_data/ellipsoidal.csv `
+    --rotational new_data/rotational.csv
+"""
 
-#project directories
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_DIR / "new_data"
 
 
 def resolve_path(path):
-    """Resolve input paths relative to the project directory."""
-
     path = Path(path)
 
     if not path.is_absolute():
@@ -27,8 +28,7 @@ def resolve_path(path):
 
 def merge_csvs(input_files):
 
-    print("\nGAIA DR4 CSV MERGER")
-    print("=" * 55)
+    print("\nGaia DR4 CSV merger")
 
     datasets = []
     reference_columns = None
@@ -56,10 +56,11 @@ def merge_csvs(input_files):
                 f"Missing source_id column in {file_path.name}"
             )
 
-        print(f"Observations: {len(df):,}")
-        print(f"Unique stars: {df['source_id'].nunique():,}")
+        if df["source_id"].isna().any():
+            raise ValueError(
+                f"Missing source_id values in {file_path.name}"
+            )
 
-        #check matching headers, ignoring an existing variable_type column because this script assigns it.
         original_columns = [
             col for col in df.columns
             if col != "variable_type"
@@ -75,17 +76,14 @@ def merge_csvs(input_files):
                 "columns in identical order."
             )
 
-        if df["source_id"].isna().any():
-            raise ValueError(
-                f"Missing source_id values in {file_path.name}"
-            )
+        print(f"Observations: {len(df):,}")
+        print(f"Unique stars: {df['source_id'].nunique():,}")
 
-        #assign classification based on the input argument.
+        df = df.drop(columns=["variable_type"], errors="ignore")
         df["variable_type"] = star_type
 
         datasets.append(df)
 
-    #merge datasets
     print("\nMerging datasets...")
 
     merged_df = pd.concat(
@@ -93,7 +91,6 @@ def merge_csvs(input_files):
         ignore_index=True
     )
 
-    # Check whether a star was assigned multiple classifications.
     classes_per_star = (
         merged_df.groupby("source_id")["variable_type"].nunique()
     )
@@ -109,7 +106,6 @@ def merge_csvs(input_files):
             "Resolve these conflicts before merging."
         )
 
-    # Check duplicate observations
     if "transit_id" in merged_df.columns:
 
         duplicate_count = merged_df.duplicated(
@@ -126,24 +122,19 @@ def merge_csvs(input_files):
                 "the source files overlap."
             )
 
-    # Generate unique output filename
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
-    output_path = (
-        DATA_DIR / f"gaia_merged_{timestamp}.csv"
-    )
+    output_path = DATA_DIR / f"gaia_merged_{timestamp}.csv"
 
     counter = 1
 
     while output_path.exists():
-
         output_path = (
             DATA_DIR /
             f"gaia_merged_{timestamp}_{counter}.csv"
         )
-
         counter += 1
 
     merged_df.to_csv(
@@ -151,13 +142,9 @@ def merge_csvs(input_files):
         index=False
     )
 
-    # Summary
-    print("\n" + "=" * 55)
-    print("MERGING COMPLETE")
-    print("=" * 55)
+    print("\nMerging complete")
 
     print(f"Total observations: {len(merged_df):,}")
-
     print(
         f"Total unique stars: "
         f"{merged_df['source_id'].nunique():,}"
@@ -205,12 +192,33 @@ def main():
         help="Path to eclipsing binary CSV"
     )
 
+    parser.add_argument(
+        "--mira",
+        required=True,
+        help="Path to Mira CSV"
+    )
+
+    parser.add_argument(
+        "--ellipsoidal",
+        required=True,
+        help="Path to ellipsoidal variable CSV"
+    )
+
+    parser.add_argument(
+        "--rotational",
+        required=True,
+        help="Path to rotational variable CSV"
+    )
+
     args = parser.parse_args()
 
     input_files = [
         (args.cepheid, "CEPHEID"),
         (args.rr_lyrae, "RR_LYRAE"),
-        (args.eclipsing_binary, "ECLIPSING_BINARY")
+        (args.eclipsing_binary, "ECLIPSING_BINARY"),
+        (args.mira, "MIRA"),
+        (args.ellipsoidal, "ELLIPSOIDAL"),
+        (args.rotational, "ROTATIONAL")
     ]
 
     merge_csvs(input_files)
